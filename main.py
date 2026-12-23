@@ -9,13 +9,20 @@ prints lead away from the wreckage, caution tape frames the scene, and a
 hard spotlight picks out the cat like a stage interrogation. No text, no
 captions -- the joke is staged entirely through posture, props and light.
 
+This renderer uses ONLY the Python standard library: all drawing primitives
+(ellipse/polygon/line fill, alpha compositing, Gaussian-style box blur for
+the spotlight glow) are hand-written over a flat RGB bytearray, and the PNG
+file itself is encoded manually (zlib deflate + PNG chunk/CRC framing via
+the `struct`/`zlib`/`binascii` modules). No Pillow/PIL import anywhere.
+
 Output: /output/entry.png (PNG, 1024x1024, well under 1 MiB).
 """
 
 import math
 import os
 import random
-from PIL import Image, ImageDraw, ImageFilter
+import struct
+import zlib
 
 W = H = 1024
 OUT_DIR = "/output"
@@ -25,7 +32,195 @@ random.seed(1337)
 
 
 # ---------------------------------------------------------------------------
-# small drawing helpers
+# framebuffer: flat bytearray, 3 bytes/pixel (RGB), row-major
+# ---------------------------------------------------------------------------
+
+class Canvas:
+    __slots__ = ("w", "h", "buf")
+
+    def __init__(self, w, h, bg=(0, 0, 0)):
+        self.w = w
+        self.h = h
+        row = bytes(bg) * w
+        self.buf = bytearray(row * h)
+
+    def set_px(self, x, y, color):
+        if 0 <= x < self.w and 0 <= y < self.h:
+            i = (y * self.w + x) * 3
+            self.buf[i] = color[0]
+            self.buf[i + 1] = color[1]
+            self.buf[i + 2] = color[2]
+
+    def blend_px(self, x, y, color, alpha):
+        """alpha in 0..255"""
+        if not (0 <= x < self.w and 0 <= y < self.h) or alpha <= 0:
+            return
+        if alpha >= 255:
+            self.set_px(x, y, color)
+            return
+        i = (y * self.w + x) * 3
+        buf = self.buf
+        a = alpha / 255.0
+        buf[i] = int(buf[i] * (1 - a) + color[0] * a)
+        buf[i + 1] = int(buf[i + 1] * (1 - a) + color[1] * a)
+        buf[i + 2] = int(buf[i + 2] * (1 - a) + color[2] * a)
+
+    def get_px(self, x, y):
+        i = (y * self.w + x) * 3
+        return (self.buf[i], self.buf[i + 1], self.buf[i + 2])
+
+    def hline(self, x0, x1, y, color, alpha=255):
+        if x1 < x0:
+            x0, x1 = x1, x0
+        for x in range(max(0, x0), min(self.w, x1 + 1)):
+            self.blend_px(x, y, color, alpha)
+
+    def rect(self, x0, y0, x1, y1, color, alpha=255):
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if y1 < y0:
+            y0, y1 = y1, y0
+        for y in range(max(0, y0), min(self.h, y1 + 1)):
+            self.hline(x0, x1, y, color, alpha)
+
+    def line(self, x0, y0, x1, y1, color, width=1, alpha=255):
+        x0, y0, x1, y1 = int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1))
+        dx = x1 - x0
+        dy = y1 - y0
+        steps = max(abs(dx), abs(dy), 1)
+        r = max(1, width) / 2.0
+        ir = int(math.ceil(r))
+        for i in range(steps + 1):
+            t = i / steps
+            px = x0 + dx * t
+            py = y0 + dy * t
+            if ir <= 1:
+                self.blend_px(int(round(px)), int(round(py)), color, alpha)
+            else:
+                self.fill_ellipse(px, py, r, r, color, alpha)
+
+    def fill_ellipse(self, cx, cy, rx, ry, color, alpha=255):
+        if rx <= 0 or ry <= 0:
+            return
+        x0 = int(math.floor(cx - rx))
+        x1 = int(math.ceil(cx + rx))
+        y0 = int(math.floor(cy - ry))
+        y1 = int(math.ceil(cy + ry))
+        rx2 = rx * rx
+        ry2 = ry * ry
+        for y in range(max(0, y0), min(self.h, y1 + 1)):
+            dy = (y + 0.5 - cy)
+            term = 1 - (dy * dy) / ry2
+            if term < 0:
+                continue
+            dx = rx * math.sqrt(term)
+            self.hline(int(round(cx - dx)), int(round(cx + dx)), y, color, alpha)
+
+    def ellipse_outline(self, cx, cy, rx, ry, color, width=2, alpha=255):
+        steps = max(64, int((rx + ry)))
+        for i in range(steps):
+            a = 2 * math.pi * i / steps
+            x = cx + rx * math.cos(a)
+            y = cy + ry * math.sin(a)
+            self.fill_ellipse(x, y, max(1, width / 2.0), max(1, width / 2.0), color, alpha)
+
+    def polygon(self, pts, color, alpha=255):
+        """Scanline polygon fill (even-odd), pts = [(x,y), ...]."""
+        if len(pts) < 3:
+            return
+        ys = [p[1] for p in pts]
+        y0 = max(0, int(math.floor(min(ys))))
+        y1 = min(self.h - 1, int(math.ceil(max(ys))))
+        n = len(pts)
+        for y in range(y0, y1 + 1):
+            yc = y + 0.5
+            xs = []
+            for i in range(n):
+                x1_, y1_ = pts[i]
+                x2_, y2_ = pts[(i + 1) % n]
+                if (y1_ <= yc < y2_) or (y2_ <= yc < y1_):
+                    t = (yc - y1_) / (y2_ - y1_)
+                    xs.append(x1_ + t * (x2_ - x1_))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self.hline(int(round(xs[i])), int(round(xs[i + 1])), y, color, alpha)
+
+    def polygon_outline(self, pts, color, width=2, alpha=255):
+        n = len(pts)
+        for i in range(n):
+            x0, y0 = pts[i]
+            x1, y1 = pts[(i + 1) % n]
+            self.line(x0, y0, x1, y1, color, width=width, alpha=alpha)
+
+    def box_blur(self, radius):
+        """In-place separable box blur, approximating a soft Gaussian glow."""
+        if radius <= 0:
+            return
+        w, h, buf = self.w, self.h, self.buf
+        for _ in range(2):
+            # horizontal pass
+            out = bytearray(len(buf))
+            for y in range(h):
+                row_off = y * w * 3
+                for c in range(3):
+                    acc = 0
+                    win = 2 * radius + 1
+                    for x in range(-radius, radius + 1):
+                        xi = min(max(x, 0), w - 1)
+                        acc += buf[row_off + xi * 3 + c]
+                    out[row_off + c] = acc // win
+                    for x in range(1, w):
+                        x_add = min(x + radius, w - 1)
+                        x_sub = max(x - radius - 1, 0)
+                        acc += buf[row_off + x_add * 3 + c] - buf[row_off + x_sub * 3 + c]
+                        out[row_off + x * 3 + c] = max(0, min(255, acc // win))
+            buf = out
+            # vertical pass
+            out2 = bytearray(len(buf))
+            for x in range(w):
+                for c in range(3):
+                    col_base = x * 3 + c
+                    acc = 0
+                    win = 2 * radius + 1
+                    for y in range(-radius, radius + 1):
+                        yi = min(max(y, 0), h - 1)
+                        acc += buf[yi * w * 3 + col_base]
+                    out2[col_base] = acc // win
+                    for y in range(1, h):
+                        y_add = min(y + radius, h - 1)
+                        y_sub = max(y - radius - 1, 0)
+                        acc += buf[y_add * w * 3 + col_base] - buf[y_sub * w * 3 + col_base]
+                        out2[y * w * 3 + col_base] = max(0, min(255, acc // win))
+            buf = out2
+        self.buf = buf
+
+    def save_png(self, path):
+        """Encode this RGB canvas as a PNG using only zlib + struct (stdlib)."""
+        w, h = self.w, self.h
+        raw = bytearray()
+        stride = w * 3
+        for y in range(h):
+            raw.append(0)  # filter type 0 (None) per scanline
+            start = y * stride
+            raw += self.buf[start:start + stride]
+        compressed = zlib.compress(bytes(raw), 9)
+
+        def chunk(tag, data):
+            out = struct.pack(">I", len(data))
+            out += tag + data
+            crc = zlib.crc32(tag + data) & 0xffffffff
+            out += struct.pack(">I", crc)
+            return out
+
+        sig = b"\x89PNG\r\n\x1a\n"
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)  # 8-bit, color type 2 = RGB
+        png = sig + chunk(b"IHDR", ihdr) + chunk(b"IDAT", compressed) + chunk(b"IEND", b"")
+        with open(path, "wb") as f:
+            f.write(png)
+
+
+# ---------------------------------------------------------------------------
+# small helpers
 # ---------------------------------------------------------------------------
 
 def lerp(a, b, t):
@@ -36,30 +231,28 @@ def lerp_color(c1, c2, t):
     return tuple(int(lerp(c1[i], c2[i], t)) for i in range(3))
 
 
-def vertical_gradient(draw, box, top_color, bottom_color):
+def vertical_gradient(cv, box, top_color, bottom_color):
     x0, y0, x1, y1 = box
     height = y1 - y0
     for i in range(height):
         t = i / max(1, height - 1)
-        draw.line([(x0, y0 + i), (x1, y0 + i)], fill=lerp_color(top_color, bottom_color, t))
+        cv.hline(x0, x1, y0 + i, lerp_color(top_color, bottom_color, t))
 
 
-def radial_spotlight(size, center, radius, color, max_alpha):
-    """Return an RGBA layer with a soft radial glow."""
-    layer = Image.new("RGBA", size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
+def radial_spotlight(cv, center, radius, color, max_alpha):
+    """Additively blend a soft radial glow straight onto the canvas."""
     cx, cy = center
-    steps = 60
+    steps = 48
     for i in range(steps, 0, -1):
         t = i / steps
         r = radius * t
         alpha = int(max_alpha * (1 - t) ** 1.6)
-        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(*color, alpha))
-    return layer
+        if alpha <= 0:
+            continue
+        cv.fill_ellipse(cx, cy, r, r, color, alpha)
 
 
-def paw_print(draw, cx, cy, scale=1.0, angle=0.0, color=(40, 32, 30, 180)):
-    """Draw a single cat paw print made of one pad + four toes, rotated."""
+def paw_print(cv, cx, cy, scale=1.0, angle=0.0, color=(40, 32, 30), alpha=180):
     def rot(px, py):
         rad = math.radians(angle)
         dx, dy = px - cx, py - cy
@@ -68,92 +261,63 @@ def paw_print(draw, cx, cy, scale=1.0, angle=0.0, color=(40, 32, 30, 180)):
         return cx + rx, cy + ry
 
     pad_w, pad_h = 30 * scale, 24 * scale
-    bbox = [cx - pad_w / 2, cy - pad_h / 2 + 10 * scale, cx + pad_w / 2, cy + pad_h / 2 + 10 * scale]
-    corners = [(bbox[0], bbox[1]), (bbox[2], bbox[1]), (bbox[2], bbox[3]), (bbox[0], bbox[3])]
-    poly = [rot(x, y) for x, y in corners]
-    draw.ellipse([min(p[0] for p in poly), min(p[1] for p in poly),
-                  max(p[0] for p in poly), max(p[1] for p in poly)], fill=color)
+    pad_cx, pad_cy = rot(cx, cy + 10 * scale)
+    cv.fill_ellipse(pad_cx, pad_cy, pad_w / 2, pad_h / 2, color, alpha)
 
     toe_positions = [(-16, -16), (-5.5, -22), (5.5, -22), (16, -16)]
     for (ox, oy) in toe_positions:
         tx, ty = cx + ox * scale, cy + oy * scale
         rx, ry = rot(tx, ty)
         r = 8.5 * scale
-        draw.ellipse([rx - r, ry - r, rx + r, ry + r], fill=color)
+        cv.fill_ellipse(rx, ry, r, r, color, alpha)
 
 
-def soft_shadow(draw, box, color=(0, 0, 0, 70)):
-    draw.ellipse(box, fill=color)
+def soft_shadow(cv, cx, cy, rx, ry, alpha=70):
+    cv.fill_ellipse(cx, cy, rx, ry, (0, 0, 0), alpha)
 
 
 # ---------------------------------------------------------------------------
 # scene pieces
 # ---------------------------------------------------------------------------
 
-def draw_floorboards(draw):
-    plank_h = 64
-    base = (120, 96, 78)
-    for i, y in enumerate(range(0, H, plank_h)):
-        shade = 1.0 if i % 2 == 0 else 0.92
-        col = tuple(int(c * shade) for c in base)
-        draw.rectangle([0, y, W, y + plank_h - 4], fill=col)
-        draw.line([(0, y + plank_h - 3), (W, y + plank_h - 3)], fill=(70, 54, 42), width=3)
-        # subtle plank seams
-        seam_x = (i * 137) % W
-        draw.line([(seam_x, y), (seam_x, y + plank_h - 4)], fill=(95, 74, 58), width=2)
+def draw_wall_and_floor(cv):
+    vertical_gradient(cv, (0, 0, W, 560), (58, 50, 66), (86, 74, 92))
+    draw_floor_region(cv)
 
 
-def draw_wall_and_floor(img):
-    draw = ImageDraw.Draw(img)
-    vertical_gradient(draw, (0, 0, W, 560), (58, 50, 66), (86, 74, 92))
-    draw_floor_region(img)
-
-
-def draw_floor_region(img):
-    floor = Image.new("RGB", (W, H - 540))
-    fd = ImageDraw.Draw(floor)
+def draw_floor_region(cv):
     plank_h = 56
     base = (118, 92, 72)
-    for i, y in enumerate(range(0, floor.height, plank_h)):
+    y0 = 540
+    for i, y in enumerate(range(0, H - y0, plank_h)):
         shade = 1.0 if i % 2 == 0 else 0.90
         col = tuple(int(c * shade) for c in base)
-        fd.rectangle([0, y, W, y + plank_h - 4], fill=col)
-        fd.line([(0, y + plank_h - 3), (W, y + plank_h - 3)], fill=(66, 50, 38), width=2)
+        cv.rect(0, y0 + y, W, y0 + y + plank_h - 4, col)
+        cv.hline(0, W, y0 + y + plank_h - 3, (66, 50, 38))
         seam_x = (i * 211 + 40) % W
-        fd.line([(seam_x, y), (seam_x, y + plank_h - 4)], fill=(96, 74, 56), width=2)
-    img.paste(floor, (0, 540))
+        cv.line(seam_x, y0 + y, seam_x, y0 + y + plank_h - 4, (96, 74, 56), width=2)
 
 
-def draw_baseboard(draw):
-    draw.rectangle([0, 530, W, 556], fill=(40, 34, 46))
-    draw.line([(0, 556), (W, 556)], fill=(20, 16, 26), width=4)
+def draw_baseboard(cv):
+    cv.rect(0, 530, W, 556, (40, 34, 46))
+    cv.hline(0, W, 556, (20, 16, 26))
+    cv.hline(0, W, 557, (20, 16, 26))
 
 
-def draw_caution_tape(img, y, wobble, label_gap=46):
-    """Diagonal yellow/black hazard tape band across the image, slightly sagging."""
-    tape = Image.new("RGBA", (W, 130), (0, 0, 0, 0))
-    td = ImageDraw.Draw(tape)
-    band_h = 130
-    td.rectangle([0, 0, W, band_h], fill=(235, 180, 30, 255))
+def draw_caution_tape(cv, y, band_h=90):
+    """Yellow/black hazard tape band across the full width."""
+    cv.rect(0, y, W, y + band_h, (235, 180, 30))
     stripe_w = 46
-    offset = 0
     x = -stripe_w
     while x < W + band_h:
-        pts = [(x, 0), (x + stripe_w, 0), (x + stripe_w - band_h, band_h), (x - band_h, band_h)]
-        td.polygon(pts, fill=(25, 22, 20, 255))
+        pts = [(x, y), (x + stripe_w, y), (x + stripe_w - band_h, y + band_h), (x - band_h, y + band_h)]
+        cv.polygon(pts, (25, 22, 20))
         x += stripe_w * 2
-    # thin edge lines for a printed-tape look
-    td.line([(0, 6), (W, 6)], fill=(25, 22, 20, 180), width=3)
-    td.line([(0, band_h - 6), (W, band_h - 6)], fill=(25, 22, 20, 180), width=3)
-
-    # slight sag via a sinusoidal vertical shift per column (simulate by rotating small amount)
-    tape = tape.rotate(wobble, resample=Image.BICUBIC, expand=False)
-    img.alpha_composite(tape, (0, y))
+    cv.hline(0, W, y + 6, (25, 22, 20), alpha=180)
+    cv.hline(0, W, y + band_h - 6, (25, 22, 20), alpha=180)
 
 
-def draw_fishbowl_wreckage(draw, cx, base_y):
-    """Overturned fishbowl, water puddle, scattered fish-shaped treats and shards."""
-    # water puddle (irregular blob) under/around the bowl
+def draw_fishbowl_wreckage(cv, cx, base_y):
     puddle_pts = []
     n = 26
     for i in range(n):
@@ -161,38 +325,26 @@ def draw_fishbowl_wreckage(draw, cx, base_y):
         rx = 150 + random.uniform(-18, 22)
         ry = 70 + random.uniform(-10, 14)
         puddle_pts.append((cx + math.cos(ang) * rx, base_y + 18 + math.sin(ang) * ry))
-    draw.polygon(puddle_pts, fill=(120, 190, 210, 120))
-    draw.polygon(puddle_pts, outline=(150, 210, 225, 160))
+    cv.polygon(puddle_pts, (40, 150, 185), alpha=210)
 
-    # a few puddle highlights
     for _ in range(5):
         hx = cx + random.uniform(-110, 110)
         hy = base_y + random.uniform(-10, 30)
-        draw.ellipse([hx - 10, hy - 4, hx + 10, hy + 4], fill=(205, 235, 240, 90))
+        cv.fill_ellipse(hx, hy, 10, 4, (170, 225, 235), alpha=150)
 
-    # the fishbowl itself, lying on its side (an ellipse "mouth" + curved body)
     bowl_cx, bowl_cy = cx - 60, base_y - 10
-    # body (glass, semi-transparent look via light blue-grey with outline)
-    draw.ellipse([bowl_cx - 95, bowl_cy - 70, bowl_cx + 95, bowl_cy + 70],
-                 outline=(210, 230, 235, 230), width=6)
-    draw.ellipse([bowl_cx - 95, bowl_cy - 70, bowl_cx + 95, bowl_cy + 70],
-                 fill=(225, 240, 245, 40))
-    # bowl mouth (rim) as an ellipse near the open edge
-    draw.ellipse([bowl_cx + 35, bowl_cy - 38, bowl_cx + 118, bowl_cy + 38],
-                 outline=(180, 205, 212, 255), width=5)
-    # glass shine streak
-    draw.line([(bowl_cx - 55, bowl_cy - 40), (bowl_cx - 15, bowl_cy - 55)],
-              fill=(255, 255, 255, 160), width=6)
+    cv.ellipse_outline(bowl_cx, bowl_cy, 95, 70, (30, 110, 130), width=7, alpha=255)
+    cv.fill_ellipse(bowl_cx, bowl_cy, 93, 68, (60, 150, 175), alpha=130)
+    cv.ellipse_outline(bowl_cx + 76, bowl_cy, 41, 38, (20, 90, 108), width=6, alpha=255)
+    cv.line(bowl_cx - 55, bowl_cy - 40, bowl_cx - 15, bowl_cy - 55, (235, 250, 252), width=6, alpha=190)
 
-    # little pebbles spilled from the bowl
     for _ in range(10):
         px = bowl_cx + random.uniform(-70, 90)
         py = bowl_cy + random.uniform(20, 70)
         r = random.uniform(3, 7)
         shade = random.choice([(150, 120, 95), (170, 140, 110), (120, 95, 75)])
-        draw.ellipse([px - r, py - r, px + r, py + r], fill=shade)
+        cv.fill_ellipse(px, py, r, r, shade)
 
-    # scattered fish-shaped treats / toy fish, flung outward
     fish_positions = [
         (cx + 140, base_y + 40, 0.9, -20),
         (cx + 210, base_y + 10, 0.7, 35),
@@ -201,10 +353,10 @@ def draw_fishbowl_wreckage(draw, cx, base_y):
         (cx + 260, base_y + 80, 0.6, -40),
     ]
     for (fx, fy, scale, ang) in fish_positions:
-        draw_fish_treat(draw, fx, fy, scale, ang)
+        draw_fish_treat(cv, fx, fy, scale, ang)
 
 
-def draw_fish_treat(draw, cx, cy, scale, angle):
+def draw_fish_treat(cv, cx, cy, scale, angle):
     rad = math.radians(angle)
 
     def rot(px, py):
@@ -224,16 +376,18 @@ def draw_fish_treat(draw, cx, cy, scale, angle):
         (cx - length / 6, cy + width / 2),
     ]
     body = [rot(x, y) for x, y in body]
-    draw.polygon(body, fill=(214, 150, 70, 255), outline=(150, 100, 40, 255))
+    cv.polygon(body, (214, 150, 70))
+    cv.polygon_outline(body, (150, 100, 40), width=2)
     tail = [(cx - length / 2, cy), (cx - length / 2 - 16 * scale, cy - 14 * scale),
             (cx - length / 2 - 16 * scale, cy + 14 * scale)]
     tail = [rot(x, y) for x, y in tail]
-    draw.polygon(tail, fill=(214, 150, 70, 255), outline=(150, 100, 40, 255))
+    cv.polygon(tail, (214, 150, 70))
+    cv.polygon_outline(tail, (150, 100, 40), width=2)
     eye = rot(cx + length / 3, cy - 2)
-    draw.ellipse([eye[0] - 2.4, eye[1] - 2.4, eye[0] + 2.4, eye[1] + 2.4], fill=(60, 30, 10, 255))
+    cv.fill_ellipse(eye[0], eye[1], 2.4, 2.4, (60, 30, 10))
 
 
-def draw_paw_trail(draw, start, end, n=7, scale=1.0):
+def draw_paw_trail(cv, start, end, n=7, scale=1.0):
     sx, sy = start
     ex, ey = end
     for i in range(n):
@@ -244,17 +398,15 @@ def draw_paw_trail(draw, start, end, n=7, scale=1.0):
         x += side * 26
         heading = math.degrees(math.atan2(ey - sy, ex - sx)) + 90
         fade = int(190 * (1 - 0.55 * t))
-        paw_print(draw, x, y, scale=scale * (1.0 - 0.1 * t), angle=heading,
-                  color=(45, 35, 32, max(60, fade)))
+        paw_print(cv, x, y, scale=scale * (1.0 - 0.1 * t), angle=heading,
+                  color=(45, 35, 32), alpha=max(60, fade))
 
 
 # ---------------------------------------------------------------------------
-# the cat (detective, magnifying glass, trench-coat vibe via collar+hat)
+# the cat (detective, magnifying glass, deerstalker hat)
 # ---------------------------------------------------------------------------
 
-def draw_cat(img, cx, cy, scale=1.0):
-    draw = ImageDraw.Draw(img, "RGBA")
-
+def draw_cat(cv, cx, cy, scale=1.0):
     fur_main = (72, 70, 92)
     fur_dark = (50, 48, 66)
     fur_light = (102, 98, 124)
@@ -263,10 +415,8 @@ def draw_cat(img, cx, cy, scale=1.0):
     def S(v):
         return v * scale
 
-    # ---- contact shadow ----
-    soft_shadow(draw, [cx - S(150), cy + S(150), cx + S(150), cy + S(185)], (10, 8, 14, 90))
+    soft_shadow(cv, cx, cy + S(167), S(150), S(18), alpha=90)
 
-    # ---- tail, curled proudly around the paws ----
     tail_pts = [
         (cx + S(95), cy + S(120)),
         (cx + S(170), cy + S(100)),
@@ -276,90 +426,71 @@ def draw_cat(img, cx, cy, scale=1.0):
         (cx + S(160), cy + S(55)),
         (cx + S(120), cy + S(95)),
     ]
-    draw.polygon(tail_pts, fill=fur_main)
-    draw.ellipse([cx + S(150), cy - S(22), cx + S(196), cy + S(18)], fill=fur_dark)
+    cv.polygon(tail_pts, fur_main)
+    cv.fill_ellipse(cx + S(173), cy - S(2), S(23), S(20), fur_dark)
 
-    # ---- body (sitting, chest puffed out proudly) ----
-    body_box = [cx - S(110), cy - S(60), cx + S(110), cy + S(150)]
-    draw.ellipse(body_box, fill=fur_main)
-    # chest patch
-    draw.ellipse([cx - S(55), cy - S(10), cx + S(55), cy + S(140)], fill=cream)
+    body_cx, body_cy = cx, cy + S(45)
+    cv.fill_ellipse(body_cx, body_cy, S(110), S(105), fur_main)
+    cv.fill_ellipse(cx, cy + S(65), S(55), S(75), cream)
 
-    # ---- front paws together (prim, "who, me?" pose) ----
-    draw.ellipse([cx - S(46), cy + S(118), cx - S(6), cy + S(160)], fill=cream)
-    draw.ellipse([cx + S(6), cy + S(118), cx + S(46), cy + S(160)], fill=cream)
-    draw.ellipse([cx - S(46), cy + S(140), cx - S(6), cy + S(150)], fill=(210, 196, 170))
-    draw.ellipse([cx + S(6), cy + S(140), cx + S(46), cy + S(150)], fill=(210, 196, 170))
+    cv.fill_ellipse(cx - S(26), cy + S(139), S(20), S(21), cream)
+    cv.fill_ellipse(cx + S(26), cy + S(139), S(20), S(21), cream)
+    cv.fill_ellipse(cx - S(26), cy + S(145), S(20), S(5), (210, 196, 170))
+    cv.fill_ellipse(cx + S(26), cy + S(145), S(20), S(5), (210, 196, 170))
 
-    # ---- head ----
     head_cy = cy - S(95)
-    head_box = [cx - S(85), head_cy - S(78), cx + S(85), head_cy + S(78)]
-    draw.ellipse(head_box, fill=fur_main)
+    cv.fill_ellipse(cx, head_cy, S(85), S(78), fur_main)
 
-    # ears
     left_ear = [(cx - S(70), head_cy - S(60)), (cx - S(100), head_cy - S(140)), (cx - S(25), head_cy - S(95))]
     right_ear = [(cx + S(70), head_cy - S(60)), (cx + S(100), head_cy - S(140)), (cx + S(25), head_cy - S(95))]
-    draw.polygon(left_ear, fill=fur_main)
-    draw.polygon(right_ear, fill=fur_main)
+    cv.polygon(left_ear, fur_main)
+    cv.polygon(right_ear, fur_main)
     inner_l = [(cx - S(72), head_cy - S(68)), (cx - S(90), head_cy - S(122)), (cx - S(42), head_cy - S(92))]
     inner_r = [(cx + S(72), head_cy - S(68)), (cx + S(90), head_cy - S(122)), (cx + S(42), head_cy - S(92))]
-    draw.polygon(inner_l, fill=(150, 110, 120))
-    draw.polygon(inner_r, fill=(150, 110, 120))
+    cv.polygon(inner_l, (150, 110, 120))
+    cv.polygon(inner_r, (150, 110, 120))
 
-    # face markings (lighter muzzle)
-    draw.ellipse([cx - S(50), head_cy + S(10), cx + S(50), head_cy + S(70)], fill=cream)
+    cv.fill_ellipse(cx, head_cy + S(40), S(50), S(30), cream)
 
-    # eyes: narrowed, smug "I regret nothing" look -- key comedic beat
     eye_y = head_cy - S(6)
-    draw.ellipse([cx - S(46), eye_y - S(10), cx - S(10), eye_y + S(14)], fill=(235, 225, 120))
-    draw.ellipse([cx + S(10), eye_y - S(10), cx + S(46), eye_y + S(14)], fill=(235, 225, 120))
-    # narrowed pupils (slits), giving a relaxed / unbothered expression
-    draw.ellipse([cx - S(30), eye_y - S(4), cx - S(24), eye_y + S(8)], fill=(20, 20, 20))
-    draw.ellipse([cx + S(24), eye_y - S(4), cx + S(30), eye_y + S(8)], fill=(20, 20, 20))
-    # heavy-lidded upper eyelids for smugness
-    draw.line([(cx - S(47), eye_y - S(9)), (cx - S(9), eye_y - S(13))], fill=fur_dark, width=int(max(2, S(4))))
-    draw.line([(cx + S(9), eye_y - S(13)), (cx + S(47), eye_y - S(9))], fill=fur_dark, width=int(max(2, S(4))))
+    cv.fill_ellipse(cx - S(28), eye_y + S(2), S(18), S(12), (235, 225, 120))
+    cv.fill_ellipse(cx + S(28), eye_y + S(2), S(18), S(12), (235, 225, 120))
+    cv.fill_ellipse(cx - S(27), eye_y + S(2), S(3), S(6), (20, 20, 20))
+    cv.fill_ellipse(cx + S(27), eye_y + S(2), S(3), S(6), (20, 20, 20))
+    cv.line(cx - S(47), eye_y - S(9), cx - S(9), eye_y - S(13), fur_dark, width=int(max(2, S(4))))
+    cv.line(cx + S(9), eye_y - S(13), cx + S(47), eye_y - S(9), fur_dark, width=int(max(2, S(4))))
 
-    # nose + mouth (small, closed, innocent)
     nose_y = head_cy + S(26)
-    draw.polygon([(cx - S(8), nose_y), (cx + S(8), nose_y), (cx, nose_y + S(10))], fill=(170, 110, 120))
-    draw.arc([cx - S(20), nose_y, cx, nose_y + S(24)], start=10, end=90, fill=(40, 36, 34), width=int(max(2, S(3))))
-    draw.arc([cx, nose_y, cx + S(20), nose_y + S(24)], start=90, end=170, fill=(40, 36, 34), width=int(max(2, S(3))))
+    cv.polygon([(cx - S(8), nose_y), (cx + S(8), nose_y), (cx, nose_y + S(10))], (170, 110, 120))
+    cv.line(cx - S(18), nose_y + S(10), cx, nose_y + S(22), (40, 36, 34), width=int(max(2, S(3))))
+    cv.line(cx, nose_y + S(22), cx + S(18), nose_y + S(10), (40, 36, 34), width=int(max(2, S(3))))
 
-    # whiskers
     for dy in (-10, 0, 10):
-        draw.line([(cx - S(48), nose_y + S(dy * 0.6)), (cx - S(100), nose_y + S(dy))], fill=(230, 230, 230, 200), width=2)
-        draw.line([(cx + S(48), nose_y + S(dy * 0.6)), (cx + S(100), nose_y + S(dy))], fill=(230, 230, 230, 200), width=2)
+        cv.line(cx - S(48), nose_y + S(dy * 0.6), cx - S(100), nose_y + S(dy), (230, 230, 230), width=2, alpha=200)
+        cv.line(cx + S(48), nose_y + S(dy * 0.6), cx + S(100), nose_y + S(dy), (230, 230, 230), width=2, alpha=200)
 
-    # ---- detective hat (deerstalker-ish, instantly reads as "investigator") ----
     hat_cy = head_cy - S(62)
-    draw.ellipse([cx - S(80), hat_cy - S(18), cx + S(80), hat_cy + S(26)], fill=(96, 64, 44))
-    draw.ellipse([cx - S(66), hat_cy - S(58), cx + S(66), hat_cy + S(6)], fill=(118, 80, 54))
-    draw.ellipse([cx - S(66), hat_cy - S(58), cx + S(66), hat_cy - S(30)], fill=(96, 64, 44))
-    # front flap brim peak
-    draw.polygon([(cx - S(78), hat_cy + S(2)), (cx - S(40), hat_cy - S(6)), (cx - S(40), hat_cy + S(20))],
-                 fill=(96, 64, 44))
-    draw.polygon([(cx + S(78), hat_cy + S(2)), (cx + S(40), hat_cy - S(6)), (cx + S(40), hat_cy + S(20))],
-                 fill=(96, 64, 44))
+    cv.fill_ellipse(cx, hat_cy + S(4), S(80), S(22), (96, 64, 44))
+    cv.fill_ellipse(cx, hat_cy - S(26), S(66), S(32), (118, 80, 54))
+    cv.fill_ellipse(cx, hat_cy - S(44), S(66), S(14), (96, 64, 44))
+    cv.polygon([(cx - S(78), hat_cy + S(2)), (cx - S(40), hat_cy - S(6)), (cx - S(40), hat_cy + S(20))],
+               (96, 64, 44))
+    cv.polygon([(cx + S(78), hat_cy + S(2)), (cx + S(40), hat_cy - S(6)), (cx + S(40), hat_cy + S(20))],
+               (96, 64, 44))
 
-    # ---- magnifying glass held up near a paw, pointed at the wreckage (off to the right) ----
     glass_cx, glass_cy = cx + S(150), cy - S(70)
     handle_end = (cx + S(90), cy + S(10))
-    draw.line([glass_cx + S(26), glass_cy + S(26), handle_end[0], handle_end[1]], fill=(70, 46, 30), width=int(max(4, S(10))))
-    draw.ellipse([glass_cx - S(46), glass_cy - S(46), glass_cx + S(46), glass_cy + S(46)],
-                 fill=(190, 225, 235, 110), outline=(40, 32, 26), width=int(max(3, S(6))))
-    draw.ellipse([glass_cx - S(46), glass_cy - S(46), glass_cx + S(46), glass_cy + S(46)],
-                 outline=(230, 240, 245, 160), width=int(max(1, S(2))))
-    # little paw gripping the handle
-    draw.ellipse([handle_end[0] - S(22), handle_end[1] - S(16), handle_end[0] + S(22), handle_end[1] + S(20)],
-                 fill=fur_main)
+    cv.line(glass_cx + S(26), glass_cy + S(26), handle_end[0], handle_end[1], (70, 46, 30),
+            width=int(max(4, S(10))))
+    cv.fill_ellipse(glass_cx, glass_cy, S(46), S(46), (190, 225, 235), alpha=110)
+    cv.ellipse_outline(glass_cx, glass_cy, S(46), S(46), (40, 32, 26), width=int(max(3, S(6))))
+    cv.ellipse_outline(glass_cx, glass_cy, S(44), S(44), (230, 240, 245), width=int(max(1, S(2))), alpha=160)
+    cv.fill_ellipse(handle_end[0], handle_end[1], S(22), S(18), fur_main)
 
-    # subtle fur texture flicks on head/body for charm
     for _ in range(14):
         tx = cx + random.uniform(-80, 80) * scale
         ty = cy + random.uniform(-150, 120) * scale
-        draw.line([(tx, ty), (tx + random.uniform(-6, 6), ty - random.uniform(4, 10))],
-                  fill=fur_light, width=1)
+        cv.line(tx, ty, tx + random.uniform(-6, 6), ty - random.uniform(4, 10), fur_light, width=1)
 
 
 # ---------------------------------------------------------------------------
@@ -367,65 +498,52 @@ def draw_cat(img, cx, cy, scale=1.0):
 # ---------------------------------------------------------------------------
 
 def render():
-    img = Image.new("RGB", (W, H), (60, 52, 68))
-    draw_wall_and_floor(img)
-    draw = ImageDraw.Draw(img, "RGBA")
-    draw_baseboard(draw)
+    cv = Canvas(W, H, bg=(60, 52, 68))
+    draw_wall_and_floor(cv)
+    draw_baseboard(cv)
 
-    # crime scene wreckage sits behind/around the cat, floor-level
-    floor_y = 760
-    draw_fishbowl_wreckage(draw, cx=W // 2 + 40, base_y=floor_y)
+    floor_y = 790
+    draw_fishbowl_wreckage(cv, cx=W // 2 + 290, base_y=floor_y)
 
-    # paw print trail leading from the wreckage off toward the edge (the "getaway" route)
-    draw_paw_trail(draw, (W // 2 + 260, floor_y + 70), (W - 70, H - 90), n=6, scale=1.15)
-    draw_paw_trail(draw, (W // 2 - 40, floor_y + 40), (260, H - 60), n=5, scale=1.05)
+    draw_paw_trail(cv, (W // 2 + 420, floor_y + 60), (W - 60, H - 80), n=5, scale=1.1)
+    draw_paw_trail(cv, (W // 2 + 60, floor_y + 90), (W // 2 + 260, floor_y - 40), n=4, scale=0.95)
 
-    img = img.convert("RGBA")
+    draw_cat(cv, cx=W // 2 - 270, cy=740, scale=1.15)
 
-    # the cat itself, front and center, sitting smugly just behind the mess
-    draw_cat(img, cx=W // 2 - 30, cy=720, scale=1.55)
+    # dramatic interrogation spotlight, widened to wash over both the cat's
+    # face (the suspect) and the wreckage beside it (the evidence) so the
+    # whole gag reads as one clearly lit stage rather than one blown-up subject
+    radial_spotlight(cv, center=(W // 2, 680), radius=680, color=(255, 248, 210), max_alpha=95)
+    radial_spotlight(cv, center=(W // 2 - 270, 600), radius=260, color=(255, 252, 225), max_alpha=65)
+    radial_spotlight(cv, center=(W // 2 + 290, 790), radius=260, color=(255, 252, 225), max_alpha=55)
 
-    # dramatic interrogation spotlight -- widened and recentered so it washes
-    # over BOTH the cat's face and the wreckage below it (the punchline needs
-    # to be as legible as the suspect)
-    spot = radial_spotlight((W, H), center=(W // 2, 660), radius=640,
-                             color=(255, 248, 210), max_alpha=165)
-    img.alpha_composite(spot)
-    # second, tighter hot-spot on the face only, for a stage-interrogation accent
-    face_spot = radial_spotlight((W, H), center=(W // 2 - 30, 560), radius=300,
-                                  color=(255, 252, 225), max_alpha=90)
-    img.alpha_composite(face_spot)
-
-    # vignette to focus the eye and sell the "spotlight in a dark room" mood
-    vignette = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    vd = ImageDraw.Draw(vignette)
+    # vignette: darken the corners to focus the eye on the lit stage
+    vignette = Canvas(W, H, bg=(0, 0, 0))
+    # start from a copy of the rendered scene so we can blend a dark frame on top
     for i in range(40, 0, -1):
         t = i / 40
-        alpha = int(150 * t ** 2)
+        alpha = int(120 * t * t)
         inset = int((1 - t) * 520)
-        vd.rectangle([inset, inset, W - inset, H - inset], outline=(5, 4, 10, alpha), width=14)
-    vignette = vignette.filter(ImageFilter.GaussianBlur(40))
-    img.alpha_composite(vignette)
+        if alpha <= 0:
+            continue
+        cv.rect(inset, inset, inset + 14, H - inset, (5, 4, 10), alpha=alpha)
+        cv.rect(W - inset - 14, inset, W - inset, H - inset, (5, 4, 10), alpha=alpha)
+        cv.rect(inset, inset, W - inset, inset + 14, (5, 4, 10), alpha=alpha)
+        cv.rect(inset, H - inset - 14, W - inset, H - inset, (5, 4, 10), alpha=alpha)
 
-    # caution tape bands, crossing the frame near top and lower-mid for a "scene
-    # sealed off" read. The lower band sits just BELOW the wreckage but well
-    # above the bottom edge so it frames the mess without crowding into the
-    # dark corner vignette (which was muddying it into a brown smear).
-    draw_caution_tape(img, y=120, wobble=-4)
-    draw_caution_tape(img, y=915, wobble=3)
+    # caution tape bands, framing the scene without crowding the dark corners
+    draw_caution_tape(cv, y=118)
+    draw_caution_tape(cv, y=916)
 
-    # final flatten to RGB for a lean PNG
-    final = Image.new("RGB", (W, H), (0, 0, 0))
-    final.paste(img, (0, 0), img)
-    return final
+    return cv
 
 
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
-    img = render()
-    img.save(OUT_PATH, format="PNG", optimize=True)
+    cv = render()
+    cv.save_png(OUT_PATH)
     size = os.path.getsize(OUT_PATH)
-    print(f"Saved {OUT_PATH}: {img.size[0]}x{img.size[1]} px, {size} bytes")
+    print(f"Saved {OUT_PATH}: {cv.w}x{cv.h} px, {size} bytes")
 
 
 if __name__ == "__main__":
